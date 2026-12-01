@@ -168,6 +168,64 @@ python3 scripts/logs_to_csv.py results/logs/openmp_28604.out \
 Speedups use the serial times above as the baseline (N = 20,000: job 28027;
 N = 100,000: job 28028).
 
+## Figures 1–3
+
+Built from `results/scaling_runs.csv` and `results/serial_runs.csv`, so
+regenerate those first if a log changes. On the login node (light work):
+
+```sh
+module load matplotlib/3.7.2-gfbf-2023a
+python3 scripts/plot_results.py
+```
+
+| Figure | File | Data |
+|---|---|---|
+| 1 | `results/figures/fig1_openmp_scaling.png` | E2 (job 28604): speedup and efficiency over 1 thread |
+| 2 | `results/figures/fig2_mpi_scaling.png` | E3 (job 28860): speedup over serial job 28028 (both on `fortran`) |
+| 3 | `results/figures/fig3_splits_nodes.png` | E4 (28858) and E5 (28859): s/step per split, 1 and 2 nodes |
+
+The matplotlib module uses the same GCC 12.3.0 toolchain as `env/modules.sh`.
+Load it in a fresh shell or after `env/modules.sh`, not after
+`env/modules_openacc.sh`.
+
+## Optimization: SIMD force kernel (E8)
+
+`nbody_openmp_simd` is the OpenMP backend with a vectorized force loop
+(`src/force_openmp_simd.c`: no `j == i` branch, `omp simd` reduction) built
+with `-fno-math-errno` (`SIMD_CFLAGS` in the Makefile). `make` builds it next to
+the scalar `nbody_openmp`, so both versions stay reproducible. It is not in
+`make test`. Both runs use the same node, workload and thread counts:
+
+```sh
+. env/modules.sh && make
+sbatch --nodelist=haskell slurm/openmp.sbatch                  # scalar (before)
+sbatch --nodelist=haskell --job-name=nbody-openmp-simd \
+    --export=ALL,BINARY=build/nbody_openmp_simd slurm/openmp.sbatch   # SIMD (after)
+python3 scripts/logs_to_csv.py results/logs/openmp_30413.out \
+    results/logs/openmp_30410.out \
+    --csv results/e8_runs.csv --summary results/e8_summary.md
+```
+
+The last command regenerates `results/e8_runs.csv` and `results/e8_summary.md`
+exactly (checked). Figure 5 (`results/figures/fig5_simd.png`) comes from
+`python3 scripts/plot_results.py`, which now also reads `results/e8_runs.csv`.
+
+| Run | Job | Node | Binary | Log |
+|---|---:|---|---|---|
+| Scalar kernel (before) | 30413 | `haskell` | `b6fa5f6302e2` | `results/logs/openmp_30413.out` |
+| SIMD kernel (after) | 30410 | `haskell` | `b6fa5f6302e2`, `-fno-math-errno` | `results/logs/openmp_30410.out` |
+
+N = 20,000, 20 steps, median of 3. The SIMD kernel is 1.94× faster at 1 thread
+(1.215 → 0.626 s/step) and 1.93× at 32 threads (0.0387 → 0.0200 s/step), close
+to the 2 doubles per vector of a generic x86-64 build. It matches serial to
+rounding (compare_states PASS); it is not bit-identical because the sums are
+added in a different order. A `-march=znver4` build (8 doubles per vector,
+AVX-512) was not measured; it would have to be built inside the job, because
+the login node has no AVX.
+
+Jobs 30410 and 30413 ran before `BINARY` existed in `slurm/openmp.sbatch`;
+the commands above reproduce the same command lines (`command=` in each log).
+
 ## Hybrid correctness on the cluster
 
 ```sh
@@ -179,28 +237,81 @@ Job 28692 (`git_head` `3cf8754`, nodes `fortran` and `haskell`) compares
 (N = 1,000, 100 steps): 1, 2, 3, 4, 7 and 8 ranks on one node; 2, 3, 8 and 16
 ranks on two nodes; and 2, 4 and 8 ranks × 2 threads on two nodes. All PASS. Log: `results/logs/validate_hybrid_28692.out`.
 
-## OpenACC (E6, in progress)
+## Bottleneck analysis (E7, in progress)
 
-The job builds `nbody_openacc` on the GPU node and compares it with
-`nbody_serial`, so build the serial reference first:
+Threads vs ranks on the same 32 cores. Pure OpenMP at N = 100,000, pinned to
+`fortran` like E4:
 
 ```sh
 . env/modules.sh && make
-. env/modules_openacc.sh
-sbatch slurm/openacc.sbatch                              # any GPU
-sbatch --gres=gpu:rtx6000ada:1 slurm/openacc.sbatch      # pin Ada (cc89)
-sbatch --export=ALL,N=20000,STEPS=20 slurm/openacc.sbatch
+sbatch --nodelist=fortran --export=ALL,N=100000,STEPS=10,THREADS=32 slurm/openmp.sbatch
 ```
+
+| Run | Job | Node | Binary | s/step (median of 3) |
+|---|---:|---|---|---:|
+| OpenMP, 1 × 32 threads | 29092 | `fortran` | `9dd27ddeb5ef` | 1.039 |
+| Hybrid, 1 rank × 32 threads (E4) | 28858 | `fortran` | `cf072160ebc9` | 1.058 |
+| Pure MPI, 32 ranks × 1 thread (E3/E4) | 28858, 28860 | `fortran` | `cf072160ebc9` | 0.979 |
+
+Only the Makefile, `env/` and docs changed between `cf07216` and `9dd27dd`, not
+the force code. Notes: `results/profiling/e7_threads_vs_ranks.md`.
+
+Vectorization report of the force kernel (compile only, login node):
+
+```sh
+. env/modules.sh
+gcc -std=c11 -O2 -fopenmp -Iinclude -fopt-info-vec-missed \
+    -c src/force_openmp.c -o /dev/null 2> results/profiling/vectorization_O2.txt
+```
+
+The inner force loop is not vectorized ("control flow in loop" from the
+`j == i` test; `sqrt` "clobbers memory" through `errno`). Output:
+`results/profiling/vectorization_O2.txt`. GCC's internal temporary names (e.g.
+`_96`) can differ between compiler versions; the messages do not.
+
+## OpenACC and GPU vs CPU (E6)
+
+One RTX 6000 Ada (`haskell`) against OpenMP on 32 cores of the same node, at
+N = 1,000, 10,000, 20,000 and 100,000. Both scripts pin `haskell`, and the CPU
+sweep uses `--hint=nomultithread` with `--cpus-per-task` passed to `srun`.
+
+```sh
+. env/modules.sh && make                  # nbody_serial (reference) and nbody_openmp
+sbatch slurm/e6_openmp_sweep.sbatch       # CPU: 32 threads on haskell
+
+# in a new login shell (see the nvhpc note below)
+. env/modules_openacc.sh
+sbatch slurm/e6_openacc_sweep.sbatch      # builds nbody_openacc on the GPU node
+
+python3 scripts/plot_e6_crossover.py results/logs/e6_openacc_28906.out \
+    results/logs/e6_openmp_29841.out results/logs/serial_*.out \
+    --out results/e6_crossover
+```
+
+The last command regenerates `results/e6_crossover.csv` exactly (checked) and,
+with `module load matplotlib/3.7.2-gfbf-2023a`, `results/e6_crossover.png`.
+
+| Run | Job | Node / device | Binary | Log |
+|---|---:|---|---|---|
+| OpenACC sweep | 28906 | `haskell`, RTX 6000 Ada | `ff22609c62e5`, `-acc -gpu=cc89,cc120` | `results/logs/e6_openacc_28906.out` |
+| OpenMP baseline | 29841 | `haskell`, 32 cores | `cb4ef1943553` | `results/logs/e6_openmp_29841.out` |
+
+Job 29841's metadata shows `git_worktree=dirty`: a tracked file was modified
+when the job ran, but the binary was built from clean `cb4ef19` (its
+`git_commit` has no `-dirty` suffix). Its N = 20,000 time (0.0386 s/step)
+matches E2 (0.0389 s/step, job 28604).
+
+| N | GPU s/step | CPU, 32 threads, s/step | Faster |
+|---:|---:|---:|---|
+| 1,000 | 0.000809 | 0.000118 | CPU, 6.9× |
+| 10,000 | 0.00724 | 0.00970 | GPU, 1.3× |
+| 20,000 | 0.0275 | 0.0386 | GPU, 1.4× |
+| 100,000 | 0.407 | 1.022 | GPU, 2.5× |
+
+All GPU runs pass the comparison with serial. The first single-N check, job
+28623 (`results/logs/openacc_28623.out`, N = 1,000), also passed.
 
 Run the OpenACC commands in their own login shell. `module purge` does not
 undo nvhpc's `PATH` change, so `. env/modules.sh` afterwards in the same shell
 links with `/usr/bin/ld` and the hybrid build fails with `undefined reference
-to hwloc_...` (`env/modules.sh` now warns about this).
-
-Load `env/modules_openacc.sh` before `sbatch` while `slurm/openacc.sbatch`
-starts with plain `#!/bin/bash`: the job does not load modules itself yet
-(job 28623 logs `module command not available`).
-
-| Job | Node / GPU | `git_head` | N, steps | Result | Log |
-|---:|---|---|---|---|---|
-| 28623 | `haskell`, RTX 6000 Ada | `a302966` | 1,000, 100 | Kernel tests and comparison with serial PASS; median 0.78 ms/step (3.9× serial) | `results/logs/openacc_28623.out` |
+to hwloc_...` (`env/modules.sh` warns about this).
